@@ -81,7 +81,7 @@ AMDRMFence::~AMDRMFence() {
 
 bool AMDRMFence::init(uint64_t addr, uint64_t value) {
     if (m_lock) return true;
-    m_lock = IOLockCreate();
+    m_lock = IOLockAlloc();
     if (!m_lock) return false;
     m_event = (void *)this;
     m_addr = addr;
@@ -320,9 +320,9 @@ bool AMDRM::init(OSDictionary *properties) {
     m_commandGate = nullptr;
     m_interrupt = nullptr;
 
-    m_lock = IOLockCreate();
-    m_ringLock = IOLockCreate();
-    m_fenceLock = IOLockCreate();
+    m_lock = IOLockAlloc();
+    m_ringLock = IOLockAlloc();
+    m_fenceLock = IOLockAlloc();
     if (!m_lock || !m_ringLock || !m_fenceLock) return false;
 
     m_started = false;
@@ -391,7 +391,7 @@ bool AMDRM::mapBAR0() {
         AMDRM_LOG("BAR0 map failed\n");
         return false;
     }
-    m_mmio = (volatile uint8_t *)m_mmioMap->getVirtualAddress();
+    m_mmio = (volatile uint8_t *)m_mmioMap->getBytesNoCopy();
     m_mmioSize = m_mmioMap->getLength();
     AMDRM_LOG("BAR0 MMIO base=%p size=%llu\n",
               (void *)m_mmio, (unsigned long long)m_mmioSize);
@@ -419,7 +419,7 @@ void AMDRM::wreg(uint32_t offset, uint32_t value) {
     if (m_mmioSize && (uint64_t)offset + 4ULL > m_mmioSize) return;
     volatile uint32_t *addr = (volatile uint32_t *)(m_mmio + offset);
     *addr = OSSwapHostToLittleInt32(value);
-    OSMemoryBarrier();
+    __sync_synchronize();
 }
 
 uint64_t AMDRM::rreg64(uint32_t offset) const {
@@ -431,7 +431,7 @@ uint64_t AMDRM::rreg64(uint32_t offset) const {
 void AMDRM::wreg64(uint32_t offset, uint64_t value) {
     wreg(offset, (uint32_t)(value & 0xFFFFFFFFu));
     wreg(offset + 4u, (uint32_t)(value >> 32));
-    OSMemoryBarrier();
+    __sync_synchronize();
 }
 
 /* ---------------------------- GPU identity ------------------------------ */
@@ -542,7 +542,7 @@ bool AMDRM::gartSetup() {
         m_gartMem->release(); m_gartMem = nullptr; return false;
     }
 
-    m_gartTable = (uint64_t *)m_gartMem->getVirtualAddress();
+    m_gartTable = (uint64_t *)m_gartMem->getBytesNoCopy();
     if (!m_gartTable) { m_gartMem->release(); m_gartMem = nullptr; return false; }
     memset(m_gartTable, 0, (size_t)tableBytes);
 
@@ -601,7 +601,7 @@ bool AMDRM::gartInsert(uint64_t gpuAddr, uint64_t physAddr, uint32_t pages) {
         uint64_t phys = physAddr + (uint64_t)i * kPageSize;
         m_gartTable[base + i] = (phys & ~(uint64_t)kPageMask) | flags;
     }
-    OSMemoryBarrier();
+    __sync_synchronize();
     gartFlush();
     return true;
 }
@@ -611,7 +611,7 @@ bool AMDRM::gartRemove(uint64_t gpuAddr, uint32_t pages) {
     uint32_t base = (uint32_t)(gpuAddr >> kPageShift);
     if (base + pages > m_gartEntries) return false;
     for (uint32_t i = 0; i < pages; i++) m_gartTable[base + i] = 0;
-    OSMemoryBarrier();
+    __sync_synchronize();
     gartFlush();
     return true;
 }
@@ -631,7 +631,7 @@ void AMDRM::gartFlush() {
         if (rreg(mmVM_INVALIDATE_ENG0_ACK) & 0x1) break;
     }
     wreg(mmVM_INVALIDATE_ENG0_REQ, 0x0);
-    OSMemoryBarrier();
+    __sync_synchronize();
 }
 
 /* ------------------------------ PSP stub -------------------------------- */
@@ -843,7 +843,7 @@ bool AMDRM::ringInit(uint32_t ringBytes, uint32_t vmid) {
         m_ring.ringMem->release(); m_ring.ringMem = nullptr;
         if (m_ringLock) IOLockUnlock(m_ringLock); return false;
     }
-    m_ring.ringVirt = m_ring.ringMem->getVirtualAddress();
+    m_ring.ringVirt = m_ring.ringMem->getBytesNoCopy();
     m_ring.ringPhys = (uint64_t)m_ring.ringMem->getPhysicalAddress();
     m_ring.ringGPUAddr = m_ring.ringPhys;
     if (!m_ring.ringVirt) {
@@ -857,7 +857,7 @@ bool AMDRM::ringInit(uint32_t ringBytes, uint32_t vmid) {
     if (!m_ring.rptrMem) { /* non-fatal */ }
     else {
         m_ring.rptrMem->prepare(kIODirectionNone);
-        m_ring.rptrShadow = (volatile uint32_t *)m_ring.rptrMem->getVirtualAddress();
+        m_ring.rptrShadow = (volatile uint32_t *)m_ring.rptrMem->getBytesNoCopy();
         m_ring.rptrShadowPhys = (uint64_t)m_ring.rptrMem->getPhysicalAddress();
         m_ring.rptrShadowGPUAddr = m_ring.rptrShadowPhys;
         if (m_ring.rptrShadow) *m_ring.rptrShadow = 0;
@@ -868,7 +868,7 @@ bool AMDRM::ringInit(uint32_t ringBytes, uint32_t vmid) {
     if (!m_ring.fenceMem) { /* non-fatal */ }
     else {
         m_ring.fenceMem->prepare(kIODirectionNone);
-        m_ring.fenceVirt = (volatile uint32_t *)m_ring.fenceMem->getVirtualAddress();
+        m_ring.fenceVirt = (volatile uint32_t *)m_ring.fenceMem->getBytesNoCopy();
         m_ring.fencePhys = (uint64_t)m_ring.fenceMem->getPhysicalAddress();
         m_ring.fenceGPUAddr = m_ring.fencePhys;
         if (m_ring.fenceVirt) *m_ring.fenceVirt = 0;
@@ -920,7 +920,7 @@ bool AMDRM::ringInit(uint32_t ringBytes, uint32_t vmid) {
 
     m_ring.active = true;
     m_ring.initialized = true;
-    OSMemoryBarrier();
+    __sync_synchronize();
 
     if (m_ringLock) IOLockUnlock(m_ringLock);
     return true;
@@ -960,14 +960,14 @@ uint32_t AMDRM::ringReadRptrShadow() const {
 void AMDRM::ringWriteWptr(uint32_t wptr) {
     m_ring.wptr = wptr & m_ring.ringMask;
     if (m_mmio) { wreg(mmCP_RB0_WPTR, m_ring.wptr); wreg(mmCP_RB0_WPTR_HI, 0); }
-    OSMemoryBarrier();
+    __sync_synchronize();
 }
 
 void AMDRM::ringWriteWptr64(uint64_t wptr) {
     m_ring.wptr = (uint32_t)(wptr & m_ring.ringMask);
     m_ring.wptrHi = (uint32_t)(wptr >> 32);
     if (m_mmio) { wreg(mmCP_RB0_WPTR, m_ring.wptr); wreg(mmCP_RB0_WPTR_HI, m_ring.wptrHi); }
-    OSMemoryBarrier();
+    __sync_synchronize();
 }
 
 uint32_t AMDRM::ringUsed() const {
@@ -1002,13 +1002,13 @@ void AMDRM::ringWrite64(uint64_t value) {
 
 void AMDRM::ringAdvance() {
     if (!m_ring.initialized) return;
-    OSMemoryBarrier();
+    __sync_synchronize();
     m_ring.wptr &= m_ring.ringMask;
     if (m_mmio) {
         wreg(mmCP_RB0_WPTR, m_ring.wptr);
         wreg(mmCP_RB0_WPTR_HI, m_ring.wptrHi);
     }
-    OSMemoryBarrier();
+    __sync_synchronize();
 }
 
 void AMDRM::ringAdvanceDWORDs(uint32_t dwords) {
@@ -1195,7 +1195,7 @@ bool AMDRM::signalFence(AMDRMFence *fence, uint64_t completedValue) {
     if (addr) {
         volatile uint32_t *mem = (volatile uint32_t *)(uintptr_t)addr;
         *mem = OSSwapHostToLittleInt32((uint32_t)val);
-        OSMemoryBarrier();
+        __sync_synchronize();
     }
     fence->signal(val);
     return true;
@@ -1255,7 +1255,7 @@ IOReturn AMDRM::allocBO(uint64_t size, uint32_t flags, AMDRMBufferObject *out) {
         return kIOReturnNoMemory;
     }
 
-    void *cpu = mem->getVirtualAddress();
+    void *cpu = mem->getBytesNoCopy();
     if (!cpu) { mem->complete(kIODirectionNone); mem->release(); return kIOReturnNoMemory; }
     memset(cpu, 0, (size_t)alignedSize);
 
@@ -1915,3 +1915,5 @@ IOReturn AMDRMUserClient::externalGetInfo(IOExternalMethodArguments *args) {
     }
     return kIOReturnSuccess;
 }
+
+
