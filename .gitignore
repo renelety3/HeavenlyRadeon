@@ -1,4 +1,4 @@
-build/
+build/out/
 build_fast/
 build_cmake/
 *.o
