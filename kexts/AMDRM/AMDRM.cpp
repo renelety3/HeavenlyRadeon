@@ -391,7 +391,7 @@ bool AMDRM::mapBAR0() {
         AMDRM_LOG("BAR0 map failed\n");
         return false;
     }
-    m_mmio = (volatile uint8_t *)m_mmioMap->getBytesNoCopy();
+    m_mmio = (volatile uint8_t *)m_mmioMap->getVirtualAddress();
     m_mmioSize = m_mmioMap->getLength();
     AMDRM_LOG("BAR0 MMIO base=%p size=%llu\n",
               (void *)m_mmio, (unsigned long long)m_mmioSize);
@@ -1915,5 +1915,6 @@ IOReturn AMDRMUserClient::externalGetInfo(IOExternalMethodArguments *args) {
     }
     return kIOReturnSuccess;
 }
+
 
 
