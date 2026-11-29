@@ -10,7 +10,7 @@ mkdir -p "$OUT"
 
 CFLAGS="-target x86_64-apple-macos15.0 -isysroot $SDK -I$SDK/System/Library/Frameworks/Kernel.framework/Headers -I$SDK/System/Library/Frameworks/Kernel.framework/Headers/IOKit -I$SDK/System/Library/Frameworks/IOKit.framework/Headers -I$SDK/System/Library/Frameworks/IOKit.framework/Headers/IOKit -Wall -O2 -DKERNEL -DKERNEL_PRIVATE -D__KERNEL__ -I$ROOT/kexts"
 
-for kext in AMDRM AMDAccel AMDFB AMDAGDC; do
+for kext in AMDRM; do
     if [ -d "$SRC/$kext" ]; then
         echo "building $kext..."
         mkdir -p "$OUT/$kext.kext/Contents/MacOS"
@@ -21,7 +21,7 @@ for kext in AMDRM AMDAccel AMDFB AMDAGDC; do
         if [ -f "$OUT/$kext.o" ]; then
             clang++ -target x86_64-apple-macos15.0 -bundle -Wl,-kext \
                 "$OUT/$kext.o" -o "$OUT/$kext.kext/Contents/MacOS/$kext" \
-                -framework IOKit -framework Kernel 2>&1 | tail -5 || echo "link step (may need adjustment)"
+                -framework IOKit 2>&1 | tail -5 || echo "link step (may need adjustment)"
         fi
         if [ -f "$SRC/$kext/Info.plist" ]; then
             cp "$SRC/$kext/Info.plist" "$OUT/$kext.kext/Contents/Info.plist"
@@ -31,3 +31,5 @@ for kext in AMDRM AMDAccel AMDFB AMDAGDC; do
 done
 
 echo "kexts built -> $OUT"
+
+

@@ -51,7 +51,7 @@ bool AMDRM::start(IOService *provider) {
     pci->setMemoryEnable(true);
     pci->setIOEnable(true);
 
-    mmioMap = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
+    mmioMap = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
     if (mmioMap) mmio = (volatile uint8_t *)mmioMap->getVirtualAddress();
     IOLog("AMDRM: MMIO base=%p size=%llu\n", mmio, mmio ? mmioMap->getLength() : 0ULL);
 
