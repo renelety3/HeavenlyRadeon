@@ -383,7 +383,8 @@ const AMDRMConnector *AMDRMDCN::connector(uint32_t i) const {
     return &m_connectors[i];
 }
 
-bool AMDRMDCN::connectorHPD(uint32_t idx) {`n    const AMDRMConnector *c = connector(idx);
+bool AMDRMDCN::connectorHPD(uint32_t idx) {
+    const AMDRMConnector *c = connector(idx);
     if (!c) return false;
     return c->hpd && (c->status == kAMDRMConnectorConnected || hpdConnected(c->hpdPin));
 }
