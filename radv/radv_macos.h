@@ -1,8 +1,9 @@
-/* radv_macos.h — macOS-specific RADV hooks (AMD Radeon 610M). */
+/* radv_macos.h вЂ” macOS-specific RADV hooks (AMD Radeon 610M). */
 #pragma once
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
