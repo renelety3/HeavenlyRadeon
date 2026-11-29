@@ -16,12 +16,12 @@ for kext in AMDRM; do
         mkdir -p "$OUT/$kext.kext/Contents/MacOS"
         for f in "$SRC/$kext"/*.cpp; do
             [ -f "$f" ] || continue
-            clang++ $CFLAGS -c "$f" -o "$OUT/$kext.o" 2>&1 | tail -5
+            clang++ $CFLAGS -c "$f" -o "$OUT/$kext.o" 2>&1 
         done
         if [ -f "$OUT/$kext.o" ]; then
             clang++ -target x86_64-apple-macos15.0 -bundle -Wl,-kext \
                 "$OUT/$kext.o" -o "$OUT/$kext.kext/Contents/MacOS/$kext" \
-                -framework IOKit 2>&1 | tail -5 || echo "link step (may need adjustment)"
+                -framework IOKit 2>&1  || echo "link step (may need adjustment)"
         fi
         if [ -f "$SRC/$kext/Info.plist" ]; then
             cp "$SRC/$kext/Info.plist" "$OUT/$kext.kext/Contents/Info.plist"
@@ -31,5 +31,6 @@ for kext in AMDRM; do
 done
 
 echo "kexts built -> $OUT"
+
 
 
