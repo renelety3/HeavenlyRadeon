@@ -86,35 +86,13 @@ static inline void amdpsp_mem_barrier(void) {
 /* ------------------------- firmware name table --------------------------- */
 
 static const char *const kAMDRMPSPFirmwareNames[kAMDRMPSPFirmwareNameCount] = {
-    /* PSP core firmware (gfx1036, PSP 13.0.0; Linux amdgpu names) */
-    kPSPFirmwareSOS,        /* psp_sos.bin     */
-    kPSPFirmwareTOS,        /* psp_tos.bin     */
-    kPSPFirmwareSysDrv,     /* psp_sysdrv.bin  */
-    kPSPFirmwareSocDrv,     /* psp_soc_drv.bin */
-    kPSPFirmwareASD,        /* psp_asd.bin     */
-    kPSPFirmwareTA,         /* psp_ta.bin      */
-    kPSPFirmwareRL,         /* psp_rl.bin      */
-    kPSPFirmwareKDB,        /* psp_kdb.bin     */
-    kPSPFirmwareSPL,        /* psp_spl.bin     */
-    kPSPFirmwareSecDbg,     /* psp_sec_dbg.bin */
-    /* GFX/RLC firmware routed through PSP GFX_CMD_ID_LOAD_IP_FW */
-    kGFXFirmwarePFP,        /* gfx_pfp.bin     */
-    kGFXFirmwareME,         /* gfx_me.bin      */
-    kGFXFirmwareCE,         /* gfx_ce.bin      */
-    kGFXFirmwareMEC,        /* gfx_mec.bin     */
-    kGFXFirmwareMEC2,       /* gfx_mec2.bin    */
-    kGFXFirmwareRLC,        /* gfx_rlc.bin     */
-    kGFXFirmwareRLCV,       /* gfx_rlcv.bin    */
-    kGFXFirmwareIMU,        /* gfx_imu.bin     */
-    /* other IP firmware loaded via PSP */
-    kGFXFirmwareSMU,        /* smu_13_0_0.bin  */
-    kSDMAFirmware,          /* sdma_5_2_0.bin  */
-    kVCNFirmware,           /* vcn_3_1_0.bin   */
-    kDMCUBFirmware,         /* dmcub_1_0_0.bin */
-    /* padding to kAMDRMPSPFirmwareNameCount */
-    nullptr,
-    nullptr,
-    nullptr,
+    "psp_sos.bin", "psp_tos.bin", "psp_sysdrv.bin", "psp_soc_drv.bin",
+    "psp_asd.bin", "psp_ta.bin", "psp_rl.bin", "psp_kdb.bin",
+    "psp_spl.bin", "psp_sec_dbg.bin",
+    "gfx_pfp.bin", "gfx_me.bin", "gfx_ce.bin", "gfx_mec.bin",
+    "gfx_mec2.bin", "gfx_rlc.bin", "gfx_rlcv.bin", "gfx_imu.bin",
+    "smu_13_0_0.bin", "sdma_5_2_0.bin", "vcn_3_1_0.bin", "dmcub_1_0_0.bin",
+    nullptr, nullptr,
 };
 
 /* ---------------------- firmware type inference -------------------------- */
