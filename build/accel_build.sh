@@ -8,7 +8,7 @@ SRC="$ROOT/kexts"
 SDK="$(xcrun --sdk macosx --show-sdk-path)"
 mkdir -p "$OUT"
 
-CFLAGS="-target x86_64-apple-macos15.0 -isysroot $SDK -I$SDK/System/Library/Frameworks/Kernel.framework/Headers -I$SDK/System/Library/Frameworks/Kernel.framework/Headers/IOKit -I$SDK/System/Library/Frameworks/IOKit.framework/Headers -I$SDK/System/Library/Frameworks/IOKit.framework/Headers/IOKit -Wall -O2 -DKERNEL -DKERNEL_PRIVATE -D__KERNEL__ -I$ROOT/kexts"
+CFLAGS="-target x86_64-apple-macos15.0 -isysroot $SDK -I$SDK/System/Library/Frameworks/Kernel.framework/Headers -I$SDK/System/Library/Frameworks/Kernel.framework/Headers/IOKit -I$SDK/System/Library/Frameworks/IOKit.framework/Headers -I$SDK/System/Library/Frameworks/IOKit.framework/Headers/IOKit -Wall -Wno-deprecated-declarations -Wno-inconsistent-missing-override -O2 -DKERNEL -DKERNEL_PRIVATE -D__KERNEL__ -I$ROOT/kexts"
 
 for kext in AMDRM; do
     if [ -d "$SRC/$kext" ]; then
@@ -31,6 +31,7 @@ for kext in AMDRM; do
 done
 
 echo "kexts built -> $OUT"
+
 
 
 

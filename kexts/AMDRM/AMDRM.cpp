@@ -42,7 +42,7 @@ private:
 OSDefineMetaClassAndStructors(AMDRM, IOService)
 
 bool AMDRM::init(OSDictionary *dict) { return IOService::init(dict); }
-void AMDRM::free() { super::free(); }
+void AMDRM::free() { IOService::free(); }
 
 bool AMDRM::start(IOService *provider) {
     if (!IOService::start(provider)) return false;
