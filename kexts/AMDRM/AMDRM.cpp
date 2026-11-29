@@ -41,11 +41,11 @@ private:
 
 OSDefineMetaClassAndStructors(AMDRM, IOService)
 
-bool AMDRM::init(OSDictionary *dict) { return super::init(dict); }
+bool AMDRM::init(OSDictionary *dict) { return IOService::init(dict); }
 void AMDRM::free() { super::free(); }
 
 bool AMDRM::start(IOService *provider) {
-    if (!super::start(provider)) return false;
+    if (!IOService::start(provider)) return false;
     pci = OSDynamicCast(IOPCIDevice, provider);
     if (!pci) return false;
     pci->setMemoryEnable(true);
@@ -70,5 +70,5 @@ void AMDRM::stop(IOService *provider) {
     if (gate) { if (wl) wl->removeEventSource(gate); gate->release(); gate = nullptr; }
     if (wl) { wl->release(); wl = nullptr; }
     if (mmioMap) { mmioMap->release(); mmioMap = nullptr; mmio = nullptr; }
-    super::stop(provider);
+    IOService::stop(provider);
 }
