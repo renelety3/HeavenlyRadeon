@@ -383,8 +383,7 @@ const AMDRMConnector *AMDRMDCN::connector(uint32_t i) const {
     return &m_connectors[i];
 }
 
-bool AMDRMDCN::connectorHPD(uint32_t connector) {
-    const AMDRMConnector *c = connector(connector);
+bool AMDRMDCN::connectorHPD(uint32_t idx) {`n    const AMDRMConnector *c = connector(idx);
     if (!c) return false;
     return c->hpd && (c->status == kAMDRMConnectorConnected || hpdConnected(c->hpdPin));
 }
@@ -618,3 +617,6 @@ void AMDRMDCN::fillDefaultMode(uint32_t width, uint32_t height, uint32_t bpp,
     uint32_t raw = out->width * bppBytes;
     out->pitch = (uint32_t)amddcn_align_up(raw, kAMDRMDCNDefaultAlign);
 }
+
+
+
