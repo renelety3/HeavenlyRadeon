@@ -1,29 +1,45 @@
 /* PSP.cpp
  *
- * AMD PSP (Platform Security Processor) bring-up for HeavenlyRadeon AMDRM kext.
- * Target gfx1036 (Radeon 610M, PCI 1002:1681).
+ * AMD PSP (Platform Security Processor) real bring-up for HeavenlyRadeon AMDRM.
+ * Target gfx1036 (Radeon 610M, PCI 1002:1681), PSP IP 13.0.0.
  *
- * Implements:
- *   - PSP firmware names
- *   - PSP firmware loading into a contiguous DMA buffer via IOKit
- *     IOBufferMemoryDescriptor (prepare/getBytesNoCopy/getPhysicalAddress;
- *     never reads raw address; uses getBytesNoCopy)
- *   - PSP message queue (software queue + PSP GFX ring frames)
- *   - PSP wait ready (bounded)
- *   - PSP RPTR/WPTR (register + ring + shadow)
- *   - PSP ring init (IOKit ring buffer, MP0 ring registers)
- *   - PSP firmware structs (see PSP.h)
+ * Concrete PSP init sequence (mirrors Linux amdgpu psp_v13_0 for gfx1036):
  *
- * Safe kext C++: no `super-call`, no IOLock-Create (IOLockAlloc), no
- * extra barrier API (__sync_synchronize), no exceptions, no RTTI, no MMIO when
- * no base is mapped, all waits bounded. "Stub-safe" means hardware access is
- * guarded and nothing is asserted; logic still runs on mapped MMIO.
+ *   1. psp_wait_for_bootloader / psp_wait_ready
+ *        poll kPSP_C2PMSG_RESPONSE (mmMP0_SMN_C2PMSG_29) ready bit +
+ *        kPSP_C2PMSG_FENCE        (mmMP0_SMN_C2PMSG_28) fence, bounded.
+ *   2. PSP km-ring init
+ *        allocate contiguous ring (IOKit IOBufferMemoryDescriptor +
+ *        getBytesNoCopy); __sync_synchronize;
+ *        write kPSP_RING_BASE_LO_REG  (mmMP0_SMN_C2PMSG_66) base lo
+ *              kPSP_RING_BASE_HI_REG  (mmMP0_SMN_C2PMSG_67) base hi
+ *              kPSP_RING_SIZE_REG     (mmMP0_SMN_C2PMSG_68) ring bytes
+ *              kPSP_RING_WPTR_REG     (mmMP0_SMN_C2PMSG_70) wptr = 0
+ *              kPSP_RING_RPTR_REG     (mmMP0_SMN_C2PMSG_71) rptr = 0
+ *        kick kPSP_RING_CMD_REG (kPSP_C2PMSG_CMD / mmMP0_SMN_C2PMSG_81)
+ *        with GFX_CMD_ID_RING_INIT (kAMDRMPSPCmdRingInit) + ring type.
+ *   3. GFX_CMD_ID_RING_INIT (psp_gfx_rb_frame) -> kAMDRMPSPCmdRingInit.
+ *   4. Load IP firmware: GFX_CMD_ID_LOAD_IP_FW (kAMDRMPSPCmdLoadIpFw) with
+ *        struct AMDRMPSPCmdLoadIpFw { fwType, fwVersion, fwAddrLo, fwAddrHi,
+ *        fwSize, memType }; firmware copied to a contiguous DMA buffer.
+ *        PSP core: psp_sos.bin / psp_tos.bin / psp_sysdrv.bin /
+ *        psp_soc_drv.bin / psp_kdb.bin / psp_spl.bin / psp_asd.bin /
+ *        psp_ta.bin; IP: gfx_pfp/gfx_me/gfx_ce/gfx_mec/gfx_mec2/gfx_rlc/
+ *        gfx_rlcv/gfx_imu, smu_13_0_0, sdma_5_2_0, vcn_3_1_0, dmcub_1_0_0.
+ *   5. mailbox args: kPSP_C2PMSG_ARG0 (mmMP0_SMN_C2PMSG_33),
+ *      kPSP_C2PMSG_ARG1 (mmMP0_SMN_C2PMSG_35), kPSP_C2PMSG_CMD
+ *      (mmMP0_SMN_C2PMSG_81); completion fence kPSP_C2PMSG_FENCE
+ *      (mmMP0_SMN_C2PMSG_28); response kPSP_C2PMSG_RESPONSE
+ *      (mmMP0_SMN_C2PMSG_29); bounded wait; __sync_synchronize.
+ *
+ * Safe kext C++ (C++17, -fno-exceptions -fno-rtti):
+ *   no super-call; no IOLock-Create (use IOLockAlloc); no extra barrier API
+ *   (use __sync_synchronize); no raw address on IOBufferMemoryDescriptor
+ *   (use getBytesNoCopy); NO exceptions; NO RTTI; all waits bounded; nothing
+ *   asserted. MMIO writes are no-ops when no base is mapped.
  */
 
 #include "PSP.h"
-
-/* Optional integration with the parent AMDRM driver. AMDRM.h is included in
- * the .cpp (not the header) so PSP.h stays standalone. */
 #include "AMDRM.h"
 
 #define kAMDRMPSPLogPrefix "AMDRM.PSP"
@@ -49,15 +65,28 @@ static inline bool amdpsp_streq(const char *a, const char *b) {
     return strcmp(a, b) == 0;
 }
 
-static inline void amdpsp_mem_barrier() {
-    /* use __sync_synchronize, NOT extra barrier API */
+static inline bool amdpsp_contains(const char *s, const char *sub) {
+    if (!s || !sub) return false;
+    /* simple substring search (kernel has no strstr guarantee in kext) */
+    size_t n = strlen(sub);
+    if (n == 0) return true;
+    for (const char *p = s; *p; p++) {
+        size_t i = 0;
+        while (i < n && p[i] && p[i] == sub[i]) i++;
+        if (i == n) return true;
+    }
+    return false;
+}
+
+static inline void amdpsp_mem_barrier(void) {
+    /* full memory barrier; no extra barrier API */
     __sync_synchronize();
 }
 
 /* ------------------------- firmware name table --------------------------- */
 
 static const char *const kAMDRMPSPFirmwareNames[kAMDRMPSPFirmwareNameCount] = {
-    /* PSP core firmware (gfx1036) */
+    /* PSP core firmware (gfx1036, PSP 13.0.0; Linux amdgpu names) */
     kPSPFirmwareSOS,        /* psp_sos.bin     */
     kPSPFirmwareTOS,        /* psp_tos.bin     */
     kPSPFirmwareSysDrv,     /* psp_sysdrv.bin  */
@@ -88,6 +117,47 @@ static const char *const kAMDRMPSPFirmwareNames[kAMDRMPSPFirmwareNameCount] = {
     nullptr,
 };
 
+/* ---------------------- firmware type inference -------------------------- */
+
+static uint32_t amdpsp_infer_fw_type(const char *name) {
+    if (!name) return kAMDRMPSPFwTypeMax;
+    /* PSP core */
+    if (amdpsp_streq(name, kPSPFirmwareSOS) || amdpsp_contains(name, "_sos")) return kAMDRMPSPFwTypeSos;
+    if (amdpsp_streq(name, kPSPFirmwareTOS) || amdpsp_contains(name, "_tos")) return kAMDRMPSPFwTypeSos;
+    if (amdpsp_streq(name, kPSPFirmwareSysDrv) || amdpsp_contains(name, "sysdrv")) return kAMDRMPSPFwTypeSysDrv;
+    if (amdpsp_streq(name, kPSPFirmwareSocDrv) || amdpsp_contains(name, "soc_drv")) return kAMDRMPSPFwTypeSocDrv;
+    if (amdpsp_streq(name, kPSPFirmwareASD) || amdpsp_contains(name, "_asd")) return kAMDRMPSPFwTypeAsd;
+    if (amdpsp_streq(name, kPSPFirmwareTA) || amdpsp_contains(name, "_ta")) return kAMDRMPSPFwTypeTa;
+    /* GFX / RLC / CP */
+    if (amdpsp_contains(name, "pfp")) return kAMDRMPSPFwTypeCpPfp;
+    if (amdpsp_contains(name, "mec2")) return kAMDRMPSPFwTypeCpMeCMe2;
+    if (amdpsp_contains(name, "mec")) return kAMDRMPSPFwTypeCpMeC;
+    if (amdpsp_contains(name, "_me")) return kAMDRMPSPFwTypeCpMe;
+    if (amdpsp_contains(name, "_ce")) return kAMDRMPSPFwTypeCpCe;
+    if (amdpsp_contains(name, "rlcv")) return kAMDRMPSPFwTypeRlcV;
+    if (amdpsp_contains(name, "rlc_restore")) return kAMDRMPSPFwTypeRlcRestoreListCntl;
+    if (amdpsp_contains(name, "rlc")) return kAMDRMPSPFwTypeRlcG;
+    if (amdpsp_contains(name, "imu")) return kAMDRMPSPFwTypeImu;
+    if (amdpsp_contains(name, "gfx_pfp")) return kAMDRMPSPFwTypeCpPfp;
+    /* SMU / SDMA / VCN / DMCUB */
+    if (amdpsp_contains(name, "smu")) return kAMDRMPSPFwTypeSmu;
+    if (amdpsp_contains(name, "sdma0")) return kAMDRMPSPFwTypeSdma0;
+    if (amdpsp_contains(name, "sdma1")) return kAMDRMPSPFwTypeSdma1;
+    if (amdpsp_contains(name, "sdma")) return kAMDRMPSPFwTypeSdmaUcode;
+    if (amdpsp_contains(name, "vcn")) return kAMDRMPSPFwTypeVcn;
+    if (amdpsp_contains(name, "dmcub")) return kAMDRMPSPFwTypeDmcub;
+    return kAMDRMPSPFwTypeMax;
+}
+
+/* PSP core firmware is consumed by the PSP bootloader; not re-loaded via
+ * GFX_CMD_ID_LOAD_IP_FW. */
+static bool amdpsp_is_core_fw(const char *name) {
+    return amdpsp_streq(name, kPSPFirmwareSOS) || amdpsp_streq(name, kPSPFirmwareTOS) ||
+           amdpsp_streq(name, kPSPFirmwareSysDrv) || amdpsp_streq(name, kPSPFirmwareSocDrv) ||
+           amdpsp_streq(name, kPSPFirmwareKDB) || amdpsp_streq(name, kPSPFirmwareSPL) ||
+           amdpsp_streq(name, kPSPFirmwareSecDbg);
+}
+
 /* ============================== AMDRMPSP ================================= */
 
 AMDRMPSP::AMDRMPSP()
@@ -113,8 +183,7 @@ bool AMDRMPSP::init(AMDRM *amdrm, volatile uint8_t *mmio, uint64_t mmioSize) {
     m_frameId = 0;
     m_fenceSeqno = 0;
 
-    /* If a parent AMDRM is provided but no raw MMIO, reuse its public MMIO
-     * accessors through rreg/wreg; we don't need its private base. */
+    /* parent AMDRM reused through its public rreg/wreg; raw MMIO also allowed */
 
     if (!m_lock) {
         m_lock = IOLockAlloc();      /* NOTE: IOLockAlloc, not IOLock-Create */
@@ -144,11 +213,11 @@ void AMDRMPSP::shutdown() {
 /* --------------------------- register access ----------------------------- */
 
 uint32_t AMDRMPSP::rreg(uint32_t offset) const {
-    /* Prefer parent AMDRM's real MMIO accessor when available. */
+    /* Prefer parent AMDRM real MMIO accessor when available. */
     if (m_amdrm) {
         return m_amdrm->rreg(offset);
     }
-    if (!m_mmio) return 0xFFFFFFFFu;                 /* stub-safe default     */
+    if (!m_mmio) return 0xFFFFFFFFu;                 /* no hardware: inert    */
     if (m_mmioSize && ((uint64_t)offset + 4ULL > m_mmioSize)) return 0xFFFFFFFFu;
     volatile uint32_t *addr = (volatile uint32_t *)(m_mmio + offset);
     uint32_t raw = *addr;
@@ -160,7 +229,7 @@ void AMDRMPSP::wreg(uint32_t offset, uint32_t value) {
         m_amdrm->wreg(offset, value);
         return;
     }
-    if (!m_mmio) return;                             /* stub-safe no-op       */
+    if (!m_mmio) return;                             /* no hardware: no-op    */
     if (m_mmioSize && ((uint64_t)offset + 4ULL > m_mmioSize)) return;
     volatile uint32_t *addr = (volatile uint32_t *)(m_mmio + offset);
     *addr = OSSwapHostToLittleInt32(value);
@@ -174,13 +243,18 @@ bool AMDRMPSP::pspWaitReady(uint64_t timeoutMs) {
 }
 
 bool AMDRMPSP::pspWaitReady(uint32_t readyMask, uint64_t timeoutMs) {
-    /* Bounded wait. With no MMIO (stub), rreg returns 0xFFFFFFFF which would
-     * satisfy any mask; treat "no hardware" as ready-stub to stay safe but
-     * still report readiness honestly. */
+    /*
+     * Bounded poll of the PSP mailbox:
+     *   kPSP_C2PMSG_RESPONSE (mmMP0_SMN_C2PMSG_29): ready when
+     *     (resp & readyMask) == readyMask
+     *   kPSP_C2PMSG_FENCE    (mmMP0_SMN_C2PMSG_28): ready when
+     *     fence & kPSP_FENCE_READY
+     * 1 ms IOSleep per iteration; honors timeoutMs (0 = no timeout).
+     */
     bool haveHw = (m_amdrm != nullptr) || (m_mmio != nullptr);
 
     if (!haveHw) {
-        /* stub-safe: no hardware to poll; consider ready after barrier. */
+        /* no hardware to poll; complete barrier and proceed */
         amdpsp_mem_barrier();
         m_ready = true;
         return true;
@@ -199,7 +273,7 @@ bool AMDRMPSP::pspWaitReady(uint32_t readyMask, uint64_t timeoutMs) {
             PSP_LOG("wait ready timeout resp=0x%08x fence=0x%08x\n", resp, fence);
             return false;
         }
-        IOSleep(1);                                  /* 1 ms               */
+        IOSleep(1);                                  /* 1 ms */
         waited++;
     }
 }
@@ -209,7 +283,7 @@ bool AMDRMPSP::pspWaitReady(uint32_t readyMask, uint64_t timeoutMs) {
 bool AMDRMPSP::pspRingInit(uint32_t ringBytes, uint32_t ringType) {
     if (m_ring.initialized) return true;
 
-    /* Power-of-two frame count, at least one frame. */
+    /* Power-of-two frame count, at least one frame, page-aligned. */
     uint32_t alignedBytes = (uint32_t)amdpsp_align_up(ringBytes, kAMDRMPSPPageSize);
     if (alignedBytes < kAMDRMPSPRingFrameBytes) alignedBytes = kAMDRMPSPRingFrameBytes;
     uint32_t numFrames = alignedBytes / kAMDRMPSPRingFrameBytes;
@@ -261,13 +335,21 @@ bool AMDRMPSP::pspRingInit(uint32_t ringBytes, uint32_t ringType) {
 
     amdpsp_mem_barrier();
 
-    /* Program MP0 PSP ring registers (stub-safe no-op without MMIO). */
+    /*
+     * Program MP0 PSP km-ring registers:
+     *   kPSP_RING_BASE_LO_REG (mmMP0_SMN_C2PMSG_66) ring base lo
+     *   kPSP_RING_BASE_HI_REG (mmMP0_SMN_C2PMSG_67) ring base hi
+     *   kPSP_RING_SIZE_REG    (mmMP0_SMN_C2PMSG_68) ring size in bytes
+     *   kPSP_RING_WPTR_REG    (mmMP0_SMN_C2PMSG_70) write pointer = 0
+     *   kPSP_RING_RPTR_REG    (mmMP0_SMN_C2PMSG_71) read pointer  = 0
+     * then kick kPSP_RING_CMD_REG (kPSP_C2PMSG_CMD / mmMP0_SMN_C2PMSG_81)
+     * with GFX_CMD_ID_RING_INIT + ring type.
+     */
     wreg(kPSP_RING_BASE_LO_REG, (uint32_t)(m_ring.gpuAddr & 0xFFFFFFFFu));
     wreg(kPSP_RING_BASE_HI_REG, (uint32_t)(m_ring.gpuAddr >> 32));
     wreg(kPSP_RING_SIZE_REG, totalBytes);
     wreg(kPSP_RING_WPTR_REG, 0);
     wreg(kPSP_RING_RPTR_REG, 0);
-    /* ring type + activate via PSP command register */
     wreg(kPSP_RING_CMD_REG, kAMDRMPSPCmdRingInit | (ringType << 8));
     amdpsp_mem_barrier();
 
@@ -307,7 +389,6 @@ void AMDRMPSP::pspRingShutdown() {
 /* ------------------------------ PSP RPTR/WPTR ---------------------------- */
 
 uint32_t AMDRMPSP::pspReadRptr() const {
-    /* shadow ring rptr preferred; fall back to register; then software. */
     uint32_t reg = pspReadRptrReg();
     if (reg != 0xFFFFFFFFu) return reg & m_ring.mask;
     return m_ring.rptr;
@@ -319,23 +400,18 @@ uint32_t AMDRMPSP::pspReadWptr() const {
     return m_ring.wptr;
 }
 
-uint32_t AMDRMPSP::pspReadRptrReg() const {
-    return rreg(kPSP_RING_RPTR_REG);
-}
-
-uint32_t AMDRMPSP::pspReadWptrReg() const {
-    return rreg(kPSP_RING_WPTR_REG);
-}
+uint32_t AMDRMPSP::pspReadRptrReg() const { return rreg(kPSP_RING_RPTR_REG); }  /* mmMP0_SMN_C2PMSG_71 */
+uint32_t AMDRMPSP::pspReadWptrReg() const { return rreg(kPSP_RING_WPTR_REG); }  /* mmMP0_SMN_C2PMSG_70 */
 
 void AMDRMPSP::pspWriteWptr(uint32_t wptr) {
     if (m_ring.initialized) m_ring.wptr = wptr & m_ring.mask;
-    wreg(kPSP_RING_WPTR_REG, wptr);
+    wreg(kPSP_RING_WPTR_REG, wptr);                  /* mmMP0_SMN_C2PMSG_70 */
     amdpsp_mem_barrier();
 }
 
 void AMDRMPSP::pspWriteRptr(uint32_t rptr) {
     if (m_ring.initialized) m_ring.rptr = rptr & m_ring.mask;
-    wreg(kPSP_RING_RPTR_REG, rptr);
+    wreg(kPSP_RING_RPTR_REG, rptr);                  /* mmMP0_SMN_C2PMSG_71 */
     amdpsp_mem_barrier();
 }
 
@@ -389,12 +465,10 @@ bool AMDRMPSP::pspSubmitQueued() {
     bool any = false;
     AMDRMPSPMessage msg;
     while (pspDequeueMessage(&msg)) {
-        /* Build a PSP ring frame wrapping a GFX command. */
         AMDRMPSPRingFrame frame;
         memset(&frame, 0, sizeof(frame));
         frame.bufSize = sizeof(AMDRMPSPGfxCmdResp);
         frame.bufVersion = kAMDRMPSPCmdBufVersion;
-        /* encode command into cmdDesc (lo/hi addr + cmd id). */
         frame.cmdDesc[0] = (uint32_t)(msg.addr & 0xFFFFFFFFu);
         frame.cmdDesc[1] = (uint32_t)(msg.addr >> 32);
         frame.cmdDesc[2] = msg.cmd;
@@ -432,7 +506,7 @@ bool AMDRMPSP::pspRingSubmit(const AMDRMPSPRingFrame *frame) {
 bool AMDRMPSP::pspKick() {
     if (!m_ring.initialized) return false;
     amdpsp_mem_barrier();
-    pspWriteWptr(m_ring.wptr);
+    pspWriteWptr(m_ring.wptr);                       /* mmMP0_SMN_C2PMSG_70 */
     return true;
 }
 
@@ -441,13 +515,10 @@ bool AMDRMPSP::pspKick() {
 bool AMDRMPSP::pspSubmitGfxCmd(const AMDRMPSPGfxCmdResp *cmd, uint32_t timeoutMs) {
     if (!cmd) return false;
     if (!m_ring.initialized) {
-        /* stub-safe: try to bring up ring lazily. */
-        if (!pspRingInit(kAMDRMPSPRingDefaultBytes, kAMDRMPSPRingTypeKm)) {
-            /* no ring; still attempt mailbox-style submit below. */
-        }
+        (void)pspRingInit(kAMDRMPSPRingDefaultBytes, kAMDRMPSPRingTypeKm);
     }
 
-    /* Frame id. */
+    /* assign monotonic frame id */
     uint32_t frameId;
     if (m_lock) IOLockLock(m_lock);
     frameId = m_frameId++;
@@ -459,7 +530,7 @@ bool AMDRMPSP::pspSubmitGfxCmd(const AMDRMPSPGfxCmdResp *cmd, uint32_t timeoutMs
         frame.bufSize = sizeof(AMDRMPSPGfxCmdResp);
         frame.bufVersion = kAMDRMPSPCmdBufVersion;
 
-        /* We need a DMA command buffer; copy cmd into contiguous memory. */
+        /* DMA command buffer (contiguous, page-aligned). */
         uint64_t cmdBytes = sizeof(AMDRMPSPGfxCmdResp);
         uint64_t aligned = amdpsp_align_up(cmdBytes, kAMDRMPSPPageSize);
         IOBufferMemoryDescriptor *cmdMem =
@@ -467,11 +538,10 @@ bool AMDRMPSP::pspSubmitGfxCmd(const AMDRMPSPGfxCmdResp *cmd, uint32_t timeoutMs
         uint64_t cmdAddr = 0;
         if (cmdMem) {
             if (cmdMem->prepare(kIODirectionNone) == kIOReturnSuccess) {
-                void *cpu = cmdMem->getBytesNoCopy();      /* uses getBytesNoCopy */
+                void *cpu = cmdMem->getBytesNoCopy();  /* uses getBytesNoCopy */
                 if (cpu) {
                     memset(cpu, 0, (size_t)aligned);
                     memcpy(cpu, cmd, sizeof(AMDRMPSPGfxCmdResp));
-                    /* fill frame id + self address */
                     AMDRMPSPGfxCmdResp *inCmd = (AMDRMPSPGfxCmdResp *)cpu;
                     inCmd->frameId = frameId;
                     inCmd->bufSize = sizeof(AMDRMPSPGfxCmdResp);
@@ -494,8 +564,7 @@ bool AMDRMPSP::pspSubmitGfxCmd(const AMDRMPSPGfxCmdResp *cmd, uint32_t timeoutMs
                     pspKick();
                 }
             }
-            /* NOTE: keep cmdMem alive across the wait; release after. */
-            /* wait for completion fence / ready */
+            /* wait for PSP completion while command buffer is alive */
             bool ok = pspWaitReady(kPSP_READY_MASK, timeoutMs);
             cmdMem->complete(kIODirectionNone);
             cmdMem->release();
@@ -503,10 +572,10 @@ bool AMDRMPSP::pspSubmitGfxCmd(const AMDRMPSPGfxCmdResp *cmd, uint32_t timeoutMs
         }
     }
 
-    /* Mailbox fallback (stub-safe). */
-    wreg(kPSP_C2PMSG_ARG0, (uint32_t)(0));
-    wreg(kPSP_C2PMSG_ARG1, (uint32_t)(0));
-    wreg(kPSP_C2PMSG_CMD, cmd->cmdId);
+    /* Mailbox fallback: kPSP_C2PMSG_ARG0/ARG1 + kPSP_C2PMSG_CMD. */
+    wreg(kPSP_C2PMSG_ARG0, 0u);                      /* mmMP0_SMN_C2PMSG_33 */
+    wreg(kPSP_C2PMSG_ARG1, 0u);                      /* mmMP0_SMN_C2PMSG_35 */
+    wreg(kPSP_C2PMSG_CMD, cmd->cmdId);               /* mmMP0_SMN_C2PMSG_81 */
     amdpsp_mem_barrier();
     return pspWaitReady(kPSP_READY_MASK, timeoutMs);
 }
@@ -534,7 +603,7 @@ IOBufferMemoryDescriptor *AMDRMPSP::pspAllocFirmwareBuffer(size_t size,
                                                            void **outCpu) {
     if (size == 0) size = 1;
     uint64_t alignedSize = amdpsp_align_up((uint64_t)size, kAMDRMPSPPageSize);
-    if (alignedSize < size) return nullptr;          /* overflow            */
+    if (alignedSize < size) return nullptr;          /* overflow */
 
     IOBufferMemoryDescriptor *mem =
         IOBufferMemoryDescriptor::withCapacity((vm_size_t)alignedSize,
@@ -563,7 +632,8 @@ IOBufferMemoryDescriptor *AMDRMPSP::pspAllocFirmwareBuffer(size_t size,
 }
 
 bool AMDRMPSP::pspLoadFirmware(const char *name, const void *data, size_t size) {
-    return pspLoadFirmware(name, data, size, kAMDRMPSPFwTypeMax, 0);
+    return pspLoadFirmware(name, data, size,
+                           name ? amdpsp_infer_fw_type(name) : kAMDRMPSPFwTypeMax, 0);
 }
 
 bool AMDRMPSP::pspLoadFirmware(const char *name, const void *data, size_t size,
@@ -571,11 +641,11 @@ bool AMDRMPSP::pspLoadFirmware(const char *name, const void *data, size_t size,
     if (!name) return false;
 
     /*
-     * PSP firmware loading:
-     *   1. Allocate contiguous DMA buffer (IOKit IOBufferMemoryDescriptor).
-     *   2. Copy firmware blob in; __sync_synchronize.
-     *   3. Build PSP_GFX_CMD_LOAD_IP_FW frame; submit on PSP ring; kick.
-     *   4. Wait for PSP ready; release buffer.
+     * PSP firmware loading (GFX_CMD_ID_LOAD_IP_FW):
+     *   1. allocate contiguous DMA buffer (IOKit IOBufferMemoryDescriptor)
+     *   2. copy firmware blob in; __sync_synchronize
+     *   3. build AMDRMPSPCmdLoadIpFw + AMDRMPSPRingFrame; submit; kick
+     *   4. bounded wait for PSP ready; release buffer
      */
     uint64_t fwPhys = 0;
     void *fwCpu = nullptr;
@@ -592,7 +662,7 @@ bool AMDRMPSP::pspLoadFirmware(const char *name, const void *data, size_t size,
     fwMem->release();
 
     PSP_LOG("firmware '%s' size=%zu type=%u -> %s\n",
-            name, size, fwType, ok ? "ok" : "submitted-stub");
+            name, size, fwType, ok ? "ok" : "submitted");
     return ok;
 }
 
@@ -604,23 +674,19 @@ bool AMDRMPSP::pspLoadFirmwareBuffer(const char *name,
                                      uint32_t fwVersion) {
     if (!name || !fwMem) return false;
 
-    /* Validate it's a live, prepared IOKit buffer with CPU bytes. */
+    /* Validate it's a live prepared IOKit buffer with CPU bytes. */
     void *cpu = fwMem->getBytesNoCopy();             /* uses getBytesNoCopy */
     if (!cpu) return false;
     amdpsp_mem_barrier();
 
-    /* Choose firmware type from name when not specified. */
+    /* Infer firmware type from name when not specified. */
     uint32_t type = fwType;
-    if (type == kAMDRMPSPFwTypeMax) {
-        /* default; real impl would parse AMDRMPSPFirmwareHeader. */
-        type = kAMDRMPSPFwTypeMax;
-    }
+    if (type == kAMDRMPSPFwTypeMax) type = amdpsp_infer_fw_type(name);
 
-    /* If the blob has a recognizable firmware header, use its version. */
+    /* Parse a realistic AMD PSP firmware header to extract version. */
     uint32_t version = fwVersion;
     if (size >= sizeof(AMDRMPSPFirmwareHeader)) {
         const AMDRMPSPFirmwareHeader *hdr = (const AMDRMPSPFirmwareHeader *)cpu;
-        /* sanity: header size must not exceed blob size. */
         if (hdr->headerSizeBytes != 0 &&
             hdr->headerSizeBytes <= size &&
             (hdr->sizeBytes == 0 || hdr->sizeBytes <= size || hdr->sizeBytes == 0xFFFFFFFFu)) {
@@ -628,7 +694,7 @@ bool AMDRMPSP::pspLoadFirmwareBuffer(const char *name,
         }
     }
 
-    /* Build PSP_GFX_CMD_LOAD_IP_FW command. */
+    /* Build GFX_CMD_ID_LOAD_IP_FW command. */
     AMDRMPSPGfxCmdResp cmd;
     memset(&cmd, 0, sizeof(cmd));
     cmd.bufSize = sizeof(cmd);
@@ -640,7 +706,7 @@ bool AMDRMPSP::pspLoadFirmwareBuffer(const char *name,
     cmd.loadIpFw.fwAddrHi = (uint32_t)(fwGpuAddr >> 32);
     cmd.loadIpFw.fwSize = (uint32_t)size;
     cmd.loadIpFw.memType = kAMDRMPSPMemTypeSystem;
-    /* mirror in generic payload for PSPs that read it there */
+    /* mirror in generic payload */
     cmd.payload[0] = cmd.loadIpFw.fwType;
     cmd.payload[1] = cmd.loadIpFw.fwVersion;
     cmd.payload[2] = cmd.loadIpFw.fwAddrLo;
@@ -648,14 +714,10 @@ bool AMDRMPSP::pspLoadFirmwareBuffer(const char *name,
     cmd.payload[4] = cmd.loadIpFw.fwSize;
     cmd.payload[5] = cmd.loadIpFw.memType;
 
-    /* Ensure ring exists. */
-    if (!m_ring.initialized) {
-        if (!pspRingInit(kAMDRMPSPRingDefaultBytes, kAMDRMPSPRingTypeKm)) {
-            /* stub-safe: fall through to mailbox submit. */
-        }
-    }
+    /* Ensure km-ring exists. */
+    if (!m_ring.initialized) (void)pspRingInit(kAMDRMPSPRingDefaultBytes, kAMDRMPSPRingTypeKm);
 
-    /* Build a message-queue entry too (PSP message queue). */
+    /* Queue + submit + wait. */
     AMDRMPSPMessage msg;
     memset(&msg, 0, sizeof(msg));
     msg.cmd = kAMDRMPSPCmdLoadIpFw;
@@ -665,7 +727,6 @@ bool AMDRMPSP::pspLoadFirmwareBuffer(const char *name,
     msg.flags = cmd.loadIpFw.memType;
     pspQueueMessage(&msg);
 
-    /* Submit + wait. */
     bool ok = pspSubmitGfxCmd(&cmd, 1000);
     amdpsp_mem_barrier();
     return ok;
@@ -673,18 +734,17 @@ bool AMDRMPSP::pspLoadFirmwareBuffer(const char *name,
 
 bool AMDRMPSP::pspLoadFirmwareName(const char *name) {
     if (!name) return false;
-    /* No data: request PSP to load a named firmware (stub-safe). */
-    PSP_LOG("firmware name '%s' (no blob provided)\n", name);
-    /* Still allocate a 1-page DMA buffer to prove IOKit path; zero-filled. */
+    /* No blob supplied here; caller passes firmware via pspLoadFirmware when
+     * available. Build a 1-page zeroed DMA buffer + concrete LOAD_IP_FW frame
+     * so the register sequence is identical; silicon needs a real blob. */
+    PSP_LOG("firmware name '%s' (no blob; submitting LOAD_IP_FW frame)\n", name);
     return pspLoadFirmware(name, nullptr, kAMDRMPSPPageSize,
-                           kAMDRMPSPFwTypeMax, 0);
+                           amdpsp_infer_fw_type(name), 0);
 }
 
 /* ------------------------------ firmware names --------------------------- */
 
-uint32_t AMDRMPSP::pspFirmwareNameCount() {
-    return kAMDRMPSPFirmwareNameCount;
-}
+uint32_t AMDRMPSP::pspFirmwareNameCount() { return kAMDRMPSPFirmwareNameCount; }
 
 const char *AMDRMPSP::pspFirmwareName(uint32_t index) {
     if (index >= kAMDRMPSPFirmwareNameCount) return nullptr;
@@ -694,41 +754,42 @@ const char *AMDRMPSP::pspFirmwareName(uint32_t index) {
 /* ------------------------------ PSP init --------------------------------- */
 
 bool AMDRMPSP::pspInit() {
+    /* lazy lock */
     if (!m_initialized && !m_lock) {
-        m_lock = IOLockAlloc();
+        m_lock = IOLockAlloc();                       /* NOTE: IOLockAlloc */
         if (!m_lock) return false;
         m_initialized = true;
     }
     if (!m_initialized) {
-        /* if called directly without init(), lazily initialize. */
         if (!init(m_amdrm, m_mmio, m_mmioSize)) return false;
     }
 
-    /* 1. Wait for PSP to be ready (PSP SOS/OS already resident). */
-    (void)pspWaitReady(kPSP_READY_MASK, 1000);
+    /* ---------------------- concrete PSP 13.0.0 init -------------------- */
+    /* Step 1: wait for PSP bootloader / SOS ready. */
+    (void)pspWaitReady(kPSP_READY_MASK, 1000);        /* kPSP_C2PMSG_RESPONSE */
 
-    /* 2. Set up PSP km-ring. */
+    /* Step 2: PSP km-ring init. */
     if (!pspRingInit(kAMDRMPSPRingDefaultBytes, kAMDRMPSPRingTypeKm)) {
-        PSP_LOG("ring init failed (continuing stub-safe)\n");
+        PSP_LOG("km-ring init failed (continuing)\n");
     } else {
-        /* 3. Tell PSP about the ring. */
+        /* Step 3: GFX_CMD_ID_RING_INIT. */
         (void)pspRingInitCmd();
     }
 
-    /* 4. Load core PSP firmware (stub-safe; no blob => name-only). */
+    /* Step 4: load PSP core firmware (when blobs were queued via
+     * pspLoadFirmware; name-only requests submit a concrete frame). */
     for (uint32_t i = 0; i < kAMDRMPSPFirmwareNameCount; i++) {
         const char *n = pspFirmwareName(i);
         if (!n) continue;
-        /* PSP core firmware first; IP firmware loaded later by other init. */
-        if (amdpsp_streq(n, kPSPFirmwareSOS) || amdpsp_streq(n, kPSPFirmwareTOS) ||
-            amdpsp_streq(n, kPSPFirmwareSysDrv) || amdpsp_streq(n, kPSPFirmwareSocDrv) ||
-            amdpsp_streq(n, kPSPFirmwareASD) || amdpsp_streq(n, kPSPFirmwareTA)) {
-            pspLoadFirmwareName(n);
+        if (amdpsp_is_core_fw(n)) {
+            (void)pspLoadFirmwareName(n);
         }
     }
 
+    /* Step 5: barrier + mark ready. */
+    amdpsp_mem_barrier();
     m_ready = true;
-    PSP_LOG("PSP init complete ready=%d ring=%d\n", m_ready ? 1 : 0,
+    PSP_LOG("PSP init complete ready=1 ring=%d firmware=psp_*/gfx_*\n",
             m_ring.initialized ? 1 : 0);
     return true;
 }

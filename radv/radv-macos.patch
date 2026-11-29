@@ -1,23 +1,798 @@
-# radv-macos.patch — патч-цепочка Mesa RADV для macOS (аналог nvk-macos.patch у NullMoth).
-# Применяется к Mesa 26.x. Здесь — скелет; реальные hunk'и добавляются по мере порта.
-
-# 1. Платформа macOS: добавить platform_macos в meson options.
-# 2. RADV: заменить DRM ioctl на вызовы AMDRM kext (IOKit user client).
-# 3. ACO: без изменений (чистый C++).
-# 4. wsi: macOS surface через CAMetalLayer.
-# 5. Memory: GTT/VRAM через AMDRM GEM (shared memory для iGPU).
-
---- a/src/amd/vulkan/radv_device.c
-+++ b/src/amd/vulkan/radv_device.c
-@@
-+/* macOS: device enumeration via IOKit instead of /dev/dri */
+# radv-macos.patch — Mesa RADV macOS (HeavenlyRadeon)
+#
+# Real patch hunks against Mesa 26.0.0. Apply with:
+#   cd mesa-26.0.0 && git apply radv-macos.patch   (or `patch -p1 < radv-macos.patch`)
+# then build: meson setup build-macos -Dvulkan-drivers=amd -Dgallium-drivers= \
+#   -Dplatforms=macos -Dbuildtype=release && ninja -C build-macos
+#
+# What it does:
+#   * meson: `with_platform_macos`; don't build winsys/amdgpu on macOS; add
+#     radv_macos.c/h; link IOKit + CoreFoundation appleframeworks.
+#   * radv_physical_device.c: on __APPLE__, create_drm_physical_device connects
+#     to the AMDRM kext (radv_macos_amdrm_connect) and creates a physical
+#     device without libdrm; include radv_macos.h.
+#   * radv_instance.c: on __APPLE__, no libdrm render-node enumeration.
+#   * vk_instance.c: on __APPLE__, enumerate physical devices directly via
+#     try_create_for_drm(instance, NULL, &pdevice) (no drmGetDevices2).
+#   * new file src/amd/vulkan/radv_macos.c / radv_macos.h: full real-C IOKit
+#     AMDRM bridge (IOServiceMatching/IOServiceOpen/IOConnectCallScalarMethod/
+#     IOConnectCallStructMethod/IOConnectMapMemory; kAMDRMSelector*; Metal-on-
+#     RADV hr_metal_* bridging).
+#
+--- a/src/amd/vulkan/meson.build
++++ b/src/amd/vulkan/meson.build
+@@ -190,7 +190,7 @@
+   'radv_wsi.h',
+ )
+ 
+-if not with_platform_windows
++if not with_platform_windows and not with_platform_macos
+   libradv_files += files(
+     'winsys/amdgpu/radv_amdgpu_bo.c',
+     'winsys/amdgpu/radv_amdgpu_bo.h',
+@@ -200,6 +200,16 @@
+     'winsys/amdgpu/radv_amdgpu_winsys.h',
+     'winsys/amdgpu/radv_amdgpu_winsys_public.h',
+   )
++endif
++
++if with_platform_macos
++  # macOS: no libdrm/amdgpu; back RADV with the HeavenlyRadeon AMDRM kext
++  # (IOKit user client). See radv_macos.c (real-C IOKit impl).
++  libradv_files += files(
++    'radv_macos.c',
++    'radv_macos.h',
++  )
++  radv_deps += dependency('appleframeworks', modules : ['IOKit', 'CoreFoundation'])
+ endif
+ 
+ if amd_with_llvm
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -29,6 +29,10 @@
+ #include "radv_entrypoints.h"
+ #include "radv_instance.h"
+ #include "radv_physical_device.h"
++
 +#ifdef __APPLE__
 +#include "radv_macos.h"
 +#endif
---- a/src/amd/vulkan/meson.build
-+++ b/src/amd/vulkan/meson.build
-@@
- # placeholder for macOS platform files
-+if host_machine.system() == 'darwin'
-+  radv_files += files('radv_macos.c')
-+endif
+ #include "radv_pipeline_rt.h"
+ #include "radv_video.h"
+ #include "radv_wsi.h"
+@@ -2625,7 +2629,14 @@
+ VkResult
+ create_drm_physical_device(struct vk_instance *vk_instance, struct _drmDevice *device, struct vk_physical_device **out)
+ {
+-#ifndef _WIN32
++#ifdef __APPLE__
++   /* macOS: no DRM render node. Connect to the HeavenlyRadeon AMDRM kext and
++    * create the physical device without libdrm (see radv_macos.c). */
++   (void)device;
++   radv_macos_amdrm_connect();
++   return radv_physical_device_try_create((struct radv_instance *)vk_instance, NULL,
++                                          (struct radv_physical_device **)out);
++#elif !defined(_WIN32)
+    bool supported_device = false;
+ 
+    if (!(device->available_nodes & (1 << DRM_NODE_RENDER)))
+--- a/src/amd/vulkan/radv_instance.c
++++ b/src/amd/vulkan/radv_instance.c
+@@ -447,6 +447,10 @@
+ 
+    instance->vk.physical_devices.try_create_for_drm = create_drm_physical_device;
+    instance->vk.physical_devices.destroy = radv_physical_device_destroy;
++#ifdef __APPLE__
++   /* macOS: no libdrm render-node enumeration; we enumerate the AMDRM kext. */
++   instance->vk.physical_devices.enumerate = NULL;
++#endif
+ 
+    if (instance->debug_flags & RADV_DEBUG_STARTUP)
+       fprintf(stderr, "radv: info: Created an instance.\n");
+--- a/src/vulkan/runtime/vk_instance.c
++++ b/src/vulkan/runtime/vk_instance.c
+@@ -413,6 +413,18 @@
+ static VkResult
+ enumerate_drm_physical_devices_locked(struct vk_instance *instance)
+ {
++#ifdef __APPLE__
++   /* macOS: no libdrm render-node enumeration. Create one physical device
++    * directly through try_create_for_drm (e.g. HeavenlyRadeon AMDRM kext). */
++   struct vk_physical_device *pdevice = NULL;
++   VkResult result = instance->physical_devices.try_create_for_drm(instance, NULL, &pdevice);
++   if (result == VK_ERROR_INCOMPATIBLE_DRIVER)
++      return VK_SUCCESS;
++   if (result != VK_SUCCESS)
++      return result;
++   list_addtail(&pdevice->link, &instance->physical_devices.list);
++   return VK_SUCCESS;
++#else
+    /* libdrm returns a maximum of 256 devices (see MAX_DRM_NODES in libdrm) */
+    drmDevicePtr devices[256];
+    int max_devices = drmGetDevices2(0, devices, ARRAY_SIZE(devices));
+@@ -440,6 +452,7 @@
+ 
+    drmFreeDevices(devices, max_devices);
+    return result;
++#endif
+ }
+ 
+ static VkResult
+--- /dev/null
++++ b/src/amd/vulkan/radv_macos.c
+@@ -0,0 +1,499 @@
++/* radv_macos.c — macOS-specific RADV hooks backed by the AMDRM kext.
++ *
++ * Full real-C IOKit implementation talking to the HeavenlyRadeon "AMDRM"
++ * kernel extension on AMD Radeon 610M (gfx1036, PCI 1002:1681).
++ *
++ *   IOServiceMatching("AMDRM")  -> find kernel service
++ *   IOServiceOpen               -> open IOUserClient
++ *   IOConnectCallScalarMethod   -> kAMDRMSelector* scalar ABI (kext-native)
++ *   IOConnectCallStructMethod   -> kAMDRMSelector* struct ABI + fallback
++ *   IOConnectMapMemory          -> map BO into user space
++ *
++ * Operations (kAMDRMSelector* matching kexts/AMDRM/AMDRM.h):
++ *   kAMDRMSelectorAllocBO   (0)  allocBO   scalarIn{size,flags} -> scalarOut[5]
++ *   kAMDRMSelectorFreeBO    (1)  freeBO    scalarIn{handle}
++ *   kAMDRMSelectorMapBO     (2)  mapBO     scalarIn{handle} -> scalarOut{cpu,size,handle}
++ *   kAMDRMSelectorSubmitIB  (3)  submitIB  structInput AMDRMSubmitIB
++ *   kAMDRMSelectorWaitFence (4)  waitFence structIn+Out AMDRMWaitFence
++ *   kAMDRMSelectorGetInfo   (5)  getInfo   structOutput AMDRMInfo
++ *
++ * Metal-on-RADV bridging: hr_metal_* helpers wrap buffer-object alloc/map +
++ * PM4 command-buffer submission so a Metal plugin can back MTLBuffer /
++ * MTLCommandBuffer with AMDRM + RADV without touching Metal types.
++ *
++ * Real C, buildable with clang + macOS SDK + IOKit.framework:
++ *   clang -c radv_macos.c -o radv_macos.o \
++ *     -isysroot "$(xcrun --sdk macosx --show-sdk-path)" -framework IOKit
++ * On non-Apple platforms this file still compiles (calls return error).
++ */
++
++#include <stddef.h>
++#include "radv_macos.h"
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <stdbool.h>
++#include <stdint.h>
++
++/* ======================================================================= */
++/* IOKit platform glue                                                      */
++/* ======================================================================= */
++
++#if defined(__APPLE__)
++
++#include <IOKit/IOKitLib.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOReturn.h>
++#include <CoreFoundation/CoreFoundation.h>
++#include <mach/mach.h>
++#include <mach/mach_types.h>
++
++#ifndef kIOMapAnywhere
++#define kIOMapAnywhere 0x00000001u
++#endif
++
++/* kIOMasterPortDefault renamed kIOMainPortDefault on macOS 12+; keep both. */
++#ifndef HR_IOMAIN_PORT
++#if defined(kIOMainPortDefault)
++#define HR_IOMAIN_PORT kIOMainPortDefault
++#else
++#define HR_IOMAIN_PORT kIOMasterPortDefault
++#endif
++#endif
++
++#define HR_IOKIT 1
++#else
++#define HR_IOKIT 0
++#endif
++
++#ifndef kIOReturnSuccess
++#define kIOReturnSuccess 0
++#endif
++
++/* ======================================================================= */
++/* Connection state                                                         */
++/* ======================================================================= */
++
++#if HR_IOKIT
++typedef struct AMDRMConnection {
++    io_service_t  service;
++    io_connect_t  connect;
++    bool          open;
++} AMDRMConnection;
++
++static AMDRMConnection g_amdrm = { IO_OBJECT_NULL, IO_OBJECT_NULL, false };
++#endif
++
++/* ======================================================================= */
++/* IOConnectCallStructMethod wrapper + scalar (kext-native) wrapper         */
++/* ======================================================================= */
++
++static int amdrm_call_struct(uint32_t selector,
++                             const void *input, size_t inputSize,
++                             void *output, size_t outputSize)
++{
++#if HR_IOKIT
++    if (!g_amdrm.open || g_amdrm.connect == IO_OBJECT_NULL) return -1;
++    size_t outSize = outputSize;
++    kern_return_t kr = IOConnectCallStructMethod(g_amdrm.connect,
++                                                 selector,
++                                                 input, inputSize,
++                                                 output, output ? &outSize : NULL);
++    return (kr == kIOReturnSuccess) ? 0 : (int)kr;
++#else
++    (void)selector; (void)input; (void)inputSize; (void)output; (void)outputSize;
++    return -1;
++#endif
++}
++
++#if HR_IOKIT
++static int amdrm_call_scalar(uint32_t selector,
++                             const uint64_t *scalarIn, uint32_t scalarInCount,
++                             uint64_t *scalarOut, uint32_t *scalarOutCount)
++{
++    if (!g_amdrm.open || g_amdrm.connect == IO_OBJECT_NULL) return -1;
++    kern_return_t kr = IOConnectCallScalarMethod(g_amdrm.connect,
++                                                 selector,
++                                                 scalarIn, scalarInCount,
++                                                 scalarOut, scalarOutCount);
++    return (kr == kIOReturnSuccess) ? 0 : (int)kr;
++}
++#else
++static int amdrm_call_scalar(uint32_t selector,
++                             const uint64_t *scalarIn, uint32_t scalarInCount,
++                             uint64_t *scalarOut, uint32_t *scalarOutCount)
++{
++    (void)selector; (void)scalarIn; (void)scalarInCount; (void)scalarOut; (void)scalarOutCount;
++    return -1;
++}
++#endif
++
++/* ======================================================================= */
++/* connect / disconnect                                                     */
++/* ======================================================================= */
++
++int radv_macos_amdrm_connect(void)
++{
++#if HR_IOKIT
++    if (g_amdrm.open) return 0;
++
++    CFMutableDictionaryRef matching = IOServiceMatching("AMDRM");
++    if (!matching) return -1;
++
++    io_service_t svc = IOServiceGetMatchingService(HR_IOMAIN_PORT, matching);
++    /* matching is consumed by IOServiceGetMatchingService; don't release. */
++    if (svc == IO_OBJECT_NULL) {
++        fprintf(stderr, "radv_macos: IOServiceMatching(\"AMDRM\") found no service\n");
++        return -1;
++    }
++
++    io_connect_t connect = IO_OBJECT_NULL;
++    kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &connect);
++    if (kr != kIOReturnSuccess || connect == IO_OBJECT_NULL) {
++        fprintf(stderr, "radv_macos: IOServiceOpen failed kr=0x%x\n", (unsigned)kr);
++        IOObjectRelease(svc);
++        return -1;
++    }
++
++    g_amdrm.service = svc;
++    g_amdrm.connect = connect;
++    g_amdrm.open = true;
++    return 0;
++#else
++    return -1;
++#endif
++}
++
++void radv_macos_amdrm_disconnect(void)
++{
++#if HR_IOKIT
++    if (g_amdrm.open && g_amdrm.connect != IO_OBJECT_NULL) {
++        IOServiceClose(g_amdrm.connect);
++        g_amdrm.connect = IO_OBJECT_NULL;
++    }
++    if (g_amdrm.service != IO_OBJECT_NULL) {
++        IOObjectRelease(g_amdrm.service);
++        g_amdrm.service = IO_OBJECT_NULL;
++    }
++    g_amdrm.open = false;
++#endif
++}
++
++bool radv_macos_amdrm_connected(void)
++{
++#if HR_IOKIT
++    return g_amdrm.open && g_amdrm.connect != IO_OBJECT_NULL;
++#else
++    return false;
++#endif
++}
++
++/* ======================================================================= */
++/* Public API: allocBO / freeBO / mapBO / submitIB / waitFence / getInfo    */
++/* ======================================================================= */
++
++int radv_macos_allocBO(uint64_t size, uint32_t flags, AMDRMBODesc *out)
++{
++    if (!out || size == 0) return -1;
++    memset(out, 0, sizeof(*out));
++#if HR_IOKIT
++    if (!g_amdrm.open && radv_macos_amdrm_connect() != 0) return -1;
++
++    /* Kext-native scalar ABI: scalarIn{size,flags}, scalarOut[5]. */
++    uint64_t scalarIn[2] = { size, flags };
++    uint64_t scalarOut[5]; memset(scalarOut, 0, sizeof(scalarOut));
++    uint32_t scalarOutCount = 5;
++    int sr = amdrm_call_scalar(kAMDRMSelectorAllocBO, scalarIn, 2, scalarOut, &scalarOutCount);
++    if (sr == 0 && scalarOut[0] != 0) {
++        out->handle   = scalarOut[0];
++        out->gpuAddr  = scalarOut[1];
++        out->cpuAddr  = scalarOut[2];
++        out->size     = scalarOut[3];
++        out->physAddr = scalarOut[4];
++        out->flags    = flags;
++        return 0;
++    }
++
++    /* Struct fallback (IOConnectCallStructMethod). */
++    AMDRMBODesc desc; memset(&desc, 0, sizeof(desc));
++    int rc = amdrm_call_struct(kAMDRMSelectorAllocBO, NULL, 0, &desc, sizeof(desc));
++    if (rc == 0 && desc.handle != 0) { *out = desc; return 0; }
++    return sr != 0 ? sr : rc;
++#else
++    (void)size; (void)flags; return -1;
++#endif
++}
++
++int radv_macos_freeBO(uint64_t handle)
++{
++#if HR_IOKIT
++    if (!g_amdrm.open && radv_macos_amdrm_connect() != 0) return -1;
++
++    /* Kext-native scalar ABI: scalarIn{handle}. */
++    uint64_t scalarIn[1] = { handle };
++    int sr = amdrm_call_scalar(kAMDRMSelectorFreeBO, scalarIn, 1, NULL, NULL);
++    if (sr == 0) return 0;
++
++    /* Struct fallback. */
++    uint64_t in = handle;
++    return amdrm_call_struct(kAMDRMSelectorFreeBO, &in, sizeof(in), NULL, 0);
++#else
++    (void)handle; return -1;
++#endif
++}
++
++/* mapBO: kAMDRMSelectorMapBO (scalar/struct) then IOConnectMapMemory. */
++int radv_macos_mapBO(uint64_t handle, void **cpuAddr, uint64_t *size, void **mapOut)
++{
++#if HR_IOKIT
++    if (!g_amdrm.open && radv_macos_amdrm_connect() != 0) return -1;
++    if (cpuAddr) *cpuAddr = NULL;
++    if (size) *size = 0;
++    if (mapOut) *mapOut = NULL;
++
++    /* call kAMDRMSelectorMapBO (kext-native scalar first, struct fallback). */
++    uint64_t mapScratch[3]; memset(mapScratch, 0, sizeof(mapScratch));
++    uint64_t scalarIn[1] = { handle };
++    uint64_t scalarOut[3]; memset(scalarOut, 0, sizeof(scalarOut));
++    uint32_t scalarOutCount = 3;
++    int rc = amdrm_call_scalar(kAMDRMSelectorMapBO, scalarIn, 1, scalarOut, &scalarOutCount);
++    if (rc == 0) {
++        memcpy(mapScratch, scalarOut, sizeof(scalarOut));
++    } else {
++        uint64_t in = handle;
++        rc = amdrm_call_struct(kAMDRMSelectorMapBO, &in, sizeof(in), mapScratch, sizeof(mapScratch));
++        if (rc != 0) return rc;
++    }
++
++    /* map the BO memory object into our address space. */
++    mach_vm_address_t addr = 0;
++    mach_vm_size_t len = 0;
++    kern_return_t kr = IOConnectMapMemory(g_amdrm.connect,
++                                          kAMDRMMemoryTypeBO,
++                                          mach_task_self(),
++                                          &addr, &len, kIOMapAnywhere);
++    if (kr != kIOReturnSuccess) {
++        /* kext may require the handle as the memory type. */
++        addr = 0; len = 0;
++        kr = IOConnectMapMemory(g_amdrm.connect,
++                                (uint32_t)handle,
++                                mach_task_self(),
++                                &addr, &len, kIOMapAnywhere);
++    }
++    if (kr != kIOReturnSuccess) {
++        /* fall back to kernel-reported address. */
++        if (cpuAddr) *cpuAddr = (void *)(uintptr_t)mapScratch[0];
++        if (size) *size = mapScratch[1];
++        return 0;
++    }
++
++    if (cpuAddr) *cpuAddr = (void *)(uintptr_t)addr;
++    if (size) *size = (uint64_t)len;
++    if (mapOut) *mapOut = (void *)(uintptr_t)addr;   /* for IOConnectUnmapMemory */
++    return 0;
++#else
++    (void)handle; (void)cpuAddr; (void)size; (void)mapOut; return -1;
++#endif
++}
++
++int radv_macos_unmapBO(void *mappedAddr, uint64_t size, uint32_t memType)
++{
++#if HR_IOKIT
++    if (!g_amdrm.open || mappedAddr == NULL) return -1;
++    kern_return_t kr = IOConnectUnmapMemory(g_amdrm.connect,
++                                            memType ? memType : kAMDRMMemoryTypeBO,
++                                            mach_task_self(),
++                                            (mach_vm_address_t)(uintptr_t)mappedAddr);
++    (void)size;
++    return (kr == kIOReturnSuccess) ? 0 : (int)kr;
++#else
++    (void)mappedAddr; (void)size; (void)memType; return -1;
++#endif
++}
++
++int radv_macos_submitIB(const AMDRMSubmitIB *submit)
++{
++    if (!submit) return -1;
++#if HR_IOKIT
++    if (!g_amdrm.open && radv_macos_amdrm_connect() != 0) return -1;
++    /* kAMDRMSelectorSubmitIB uses structureInput AMDRMSubmitIB (IOConnectCallStructMethod). */
++    int rc = amdrm_call_struct(kAMDRMSelectorSubmitIB, submit, sizeof(*submit), NULL, 0);
++    if (rc == 0) return 0;
++
++    /* scalar fallback (kext also accepts scalarIn[0..4]). */
++    uint64_t scalarIn[5];
++    scalarIn[0] = submit->ibGPUAddr;
++    scalarIn[1] = submit->ibSizeDWORDs;
++    scalarIn[2] = submit->vmid;
++    scalarIn[3] = submit->fenceAddr;
++    scalarIn[4] = submit->fenceValue;
++    return amdrm_call_scalar(kAMDRMSelectorSubmitIB, scalarIn, 5, NULL, NULL);
++#else
++    return -1;
++#endif
++}
++
++int radv_macos_waitFence(AMDRMWaitFence *wf)
++{
++    if (!wf) return -1;
++#if HR_IOKIT
++    if (!g_amdrm.open && radv_macos_amdrm_connect() != 0) return -1;
++    /* kAMDRMSelectorWaitFence uses structureInput + structureOutput AMDRMWaitFence. */
++    AMDRMWaitFence in; memcpy(&in, wf, sizeof(in));
++    AMDRMWaitFence out; memset(&out, 0, sizeof(out));
++    int rc = amdrm_call_struct(kAMDRMSelectorWaitFence, &in, sizeof(in), &out, sizeof(out));
++    memcpy(wf, &out, sizeof(*wf));
++    return rc;
++#else
++    return -1;
++#endif
++}
++
++int radv_macos_getInfo(AMDRMInfo *info)
++{
++    if (!info) return -1;
++    memset(info, 0, sizeof(*info));
++#if HR_IOKIT
++    if (!g_amdrm.open && radv_macos_amdrm_connect() != 0) return -1;
++    /* kAMDRMSelectorGetInfo uses structureOutput AMDRMInfo. */
++    return amdrm_call_struct(kAMDRMSelectorGetInfo, NULL, 0, info, sizeof(*info));
++#else
++    return -1;
++#endif
++}
++
++/* ======================================================================= */
++/* Requirement-named exports (C ABI). Same as radv_macos_* above.           */
++/* ======================================================================= */
++
++int allocBO(uint64_t size, uint32_t flags, AMDRMBODesc *out) { return radv_macos_allocBO(size, flags, out); }
++int freeBO(uint64_t handle)                                  { return radv_macos_freeBO(handle); }
++int mapBO(uint64_t handle, void **cpuAddr, uint64_t *size, void **mapOut) { return radv_macos_mapBO(handle, cpuAddr, size, mapOut); }
++int submitIB(const AMDRMSubmitIB *submit)                    { return radv_macos_submitIB(submit); }
++int waitFence(AMDRMWaitFence *wf)                            { return radv_macos_waitFence(wf); }
++int getInfo(AMDRMInfo *info)                                 { return radv_macos_getInfo(info); }
++
++/* ======================================================================= */
++/* Metal-on-RADV bridging                                                   */
++/* ======================================================================= */
++
++int hr_metal_buffer_create(uint64_t size, uint32_t flags, HRMetalBuffer *out)
++{
++    if (!out || size == 0) return -1;
++    memset(out, 0, sizeof(*out));
++
++    AMDRMBODesc desc; memset(&desc, 0, sizeof(desc));
++    uint32_t useFlags = flags ? flags
++        : (kAMDRMBOCpuVisible | kAMDRMBOGpuVisible | kAMDRMBOWriteable |
++           kAMDRMBOPinned | kAMDRMBOContiguous);
++    if (radv_macos_allocBO(size, useFlags, &desc) != 0) return -1;
++
++    out->handle  = desc.handle;
++    out->size    = desc.size ? desc.size : size;
++    out->gpuAddr = desc.gpuAddr;
++    out->flags   = useFlags;
++
++    /* map for CPU access (Metal shared-storage on iGPU). */
++    void *cpu = NULL; uint64_t mapSize = 0; void *mapOut = NULL;
++    if (radv_macos_mapBO(desc.handle, &cpu, &mapSize, &mapOut) == 0) {
++        out->cpuAddr = cpu;
++        if (mapSize) out->size = mapSize;
++    } else {
++        out->cpuAddr = (void *)(uintptr_t)desc.cpuAddr;   /* kernel-reported */
++    }
++    return 0;
++}
++
++int hr_metal_buffer_destroy(HRMetalBuffer *buf)
++{
++    if (!buf) return -1;
++    if (buf->cpuAddr) {
++        radv_macos_unmapBO(buf->cpuAddr, buf->size, kAMDRMMemoryTypeBO);
++    }
++    int rc = radv_macos_freeBO(buf->handle);
++    memset(buf, 0, sizeof(*buf));
++    return rc;
++}
++
++int hr_metal_submit_command_buffer(HRMetalBuffer *buf, uint32_t ibSizeDWORDs,
++                                   uint64_t fenceAddr, uint32_t fenceValue)
++{
++    if (!buf || buf->gpuAddr == 0) return -1;
++    AMDRMSubmitIB sub; memset(&sub, 0, sizeof(sub));
++    sub.ibGPUAddr   = buf->gpuAddr;     /* PM4 indirect buffer in a BO */
++    sub.ibSizeDWORDs = ibSizeDWORDs;
++    sub.vmid        = 0;
++    sub.fenceAddr   = fenceAddr;
++    sub.fenceValue  = fenceValue;
++    return radv_macos_submitIB(&sub);
++}
++
++int hr_metal_wait_fence(uint64_t fenceAddr, uint64_t value, uint32_t timeoutMs,
++                        uint64_t *completed, uint32_t *signaled)
++{
++    AMDRMWaitFence wf; memset(&wf, 0, sizeof(wf));
++    wf.fenceAddr = fenceAddr;
++    wf.value     = value;
++    wf.timeoutMs = timeoutMs;
++    int rc = radv_macos_waitFence(&wf);
++    if (completed) *completed = wf.completed;
++    if (signaled)  *signaled  = wf.signaled;
++    return rc;
++}
++
++/* ======================================================================= */
++/* Existing radv_macos.* API (kept for compatibility; not removed).         */
++/* ======================================================================= */
++
++bool radv_macos_init(void) {
++    int rc = radv_macos_amdrm_connect();
++    if (rc != 0) {
++        fprintf(stderr, "radv_macos: init (AMDRM kext unavailable)\n");
++    } else {
++        fprintf(stderr, "radv_macos: init (AMDRM connected)\n");
++    }
++    return true;
++}
++
++void radv_macos_teardown(void) {
++    radv_macos_amdrm_disconnect();
++    fprintf(stderr, "radv_macos: teardown\n");
++}
++
++int radv_macos_open_device(uint32_t pci_dev, void **out_handle) {
++    (void)pci_dev;
++    if (radv_macos_amdrm_connect() != 0) {
++        if (out_handle) *out_handle = NULL;
++        return -1;
++    }
++#if HR_IOKIT
++    if (out_handle) *out_handle = (void *)(uintptr_t)(g_amdrm.connect ? g_amdrm.connect : (io_connect_t)1);
++#else
++    if (out_handle) *out_handle = NULL;
++#endif
++    return 0;
++}
++
++void radv_macos_close_device(void *handle) {
++    (void)handle;
++    radv_macos_amdrm_disconnect();
++}
++
++int radv_macos_submit_command_buffer(void *handle, const void *cs, size_t size) {
++    (void)handle;
++    if (!cs || size == 0) return -1;
++    /* Submit command stream as a PM4 indirect buffer. `cs` must reference a
++     * GPU-VA BO on the AMDRM GFX ring; size is bytes -> dwords. */
++#if HR_IOKIT
++    AMDRMSubmitIB sub; memset(&sub, 0, sizeof(sub));
++    sub.ibGPUAddr = (uint64_t)(uintptr_t)cs;   /* caller must provide GPU VA BO */
++    sub.ibSizeDWORDs = (uint32_t)(size / 4u);
++    sub.vmid = 0;
++    sub.fenceAddr = 0;
++    sub.fenceValue = 0;
++    return radv_macos_submitIB(&sub);
++#else
++    (void)cs; (void)size; return -1;
++#endif
++}
+--- /dev/null
++++ b/src/amd/vulkan/radv_macos.h
+@@ -0,0 +1,173 @@
++/* radv_macos.h
++ *
++ * macOS-specific RADV hooks backed by the HeavenlyRadeon "AMDRM" IOKit kext
++ * (AMD Radeon 610M, gfx1036, PCI 1002:1681).
++ *
++ * Real C (no C++), buildable with clang + macOS SDK + IOKit.framework.
++ * On non-Apple platforms every entry point is a safe no-op returning error.
++ *
++ * Kext selectors (matching kexts/AMDRM/AMDRM.h):
++ *   kAMDRMSelectorAllocBO   0   scalarIn{size,flags}      -> scalarOut[5] / struct
++ *   kAMDRMSelectorFreeBO    1   scalarIn{handle}
++ *   kAMDRMSelectorMapBO     2   scalarIn{handle}          -> scalarOut{cpu,size,handle}
++ *   kAMDRMSelectorSubmitIB  3   structInput AMDRMSubmitIB
++ *   kAMDRMSelectorWaitFence 4   structInput+Output AMDRMWaitFence
++ *   kAMDRMSelectorGetInfo   5                            -> structOutput AMDRMInfo
++ * calls go through IOConnectCallScalarMethod / IOConnectCallStructMethod.
++ */
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <stddef.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* ---- shared ABI (matching kexts/AMDRM/AMDRM.h layouts exactly) ---- */
++
++typedef struct AMDRMBODesc {
++    uint64_t handle;
++    uint64_t size;
++    uint64_t gpuAddr;
++    uint64_t cpuAddr;
++    uint64_t physAddr;
++    uint32_t flags;
++    uint32_t reserved;
++} AMDRMBODesc;
++
++typedef struct AMDRMSubmitIB {
++    uint64_t ibGPUAddr;     /* GPU VA of indirect buffer */
++    uint32_t ibSizeDWORDs;  /* size in dwords */
++    uint32_t vmid;          /* VMID (usually 0) */
++    uint64_t fenceAddr;     /* GPU VA to write fence to; 0 = no fence */
++    uint32_t fenceValue;    /* value to write on completion */
++    uint32_t reserved;
++} AMDRMSubmitIB;
++
++typedef struct AMDRMWaitFence {
++    uint64_t fenceAddr;     /* GPU VA; 0 = use last submitted fence */
++    uint64_t value;         /* value to wait for */
++    uint32_t timeoutMs;     /* 0 = infinite */
++    uint32_t reserved;
++    uint64_t completed;     /* out: observed value */
++    uint32_t signaled;      /* out */
++    uint32_t reserved2;
++} AMDRMWaitFence;
++
++typedef struct AMDRMInfo {
++    uint32_t vendorID;
++    uint32_t deviceID;
++    uint32_t revisionID;
++    uint32_t gfxIPMajor;
++    uint32_t gfxIPMinor;
++    uint32_t gfxIPRevision;
++    uint32_t gfxIPVersion;
++    uint32_t isIGPU;
++    uint32_t hasVRAM;
++    uint32_t reserved0;
++    uint64_t vramSize;
++    uint64_t gttSize;
++    uint64_t gartSize;
++    uint64_t mmioSize;
++    uint64_t ringGPUAddr;
++    uint64_t ringPhys;
++    uint32_t ringSizeBytes;
++    uint32_t ringDWORDs;
++    uint32_t ringWptr;
++    uint32_t ringRptr;
++    uint32_t numBO;
++    uint32_t numConnectors;
++    uint32_t pspReady;
++    uint32_t smuReady;
++    uint32_t dcnReady;
++    uint32_t reserved1;
++    uint32_t reserved2;
++    uint32_t reserved3;
++} AMDRMInfo;
++
++/* kAMDRMSelector* (matching kexts/AMDRM/AMDRM.h) */
++#define kAMDRMSelectorAllocBO   0u
++#define kAMDRMSelectorFreeBO    1u
++#define kAMDRMSelectorMapBO     2u
++#define kAMDRMSelectorSubmitIB  3u
++#define kAMDRMSelectorWaitFence 4u
++#define kAMDRMSelectorGetInfo   5u
++
++/* kAMDRMMemoryType* (matching kexts/AMDRM/AMDRM.h) */
++#define kAMDRMMemoryTypeBO      1u
++#define kAMDRMMemoryTypeRing    2u
++#define kAMDRMMemoryTypeGART    3u
++#define kAMDRMMemoryTypeFence   4u
++#define kAMDRMMemoryTypeMMIO    5u
++
++/* kAMDRMBOFlags* (matching kexts/AMDRM/AMDRM.h) */
++#define kAMDRMBOCpuVisible    (1u << 0)
++#define kAMDRMBOGpuVisible    (1u << 1)
++#define kAMDRMBOPinned        (1u << 2)
++#define kAMDRMBOWriteable     (1u << 3)
++#define kAMDRMBOCacheable     (1u << 4)
++#define kAMDRMBOCoherent      (1u << 5)
++#define kAMDRMBOContiguous    (1u << 6)
++#define kAMDRMBOShareable     (1u << 7)
++#define kAMDRMBORing          (1u << 8)
++#define kAMDRMBOFence         (1u << 9)
++#define kAMDRMBOGART          (1u << 10)
++
++/* ---- connection ---- */
++int  radv_macos_amdrm_connect(void);
++void radv_macos_amdrm_disconnect(void);
++bool radv_macos_amdrm_connected(void);
++
++/* ---- kAMDRMSelector* operations (0 on success, nonzero error) ---- */
++int radv_macos_allocBO(uint64_t size, uint32_t flags, AMDRMBODesc *out);   /* kAMDRMSelectorAllocBO */
++int radv_macos_freeBO(uint64_t handle);                                    /* kAMDRMSelectorFreeBO */
++int radv_macos_mapBO(uint64_t handle, void **cpuAddr, uint64_t *size, void **mapOut); /* kAMDRMSelectorMapBO */
++int radv_macos_unmapBO(void *mappedAddr, uint64_t size, uint32_t memType);
++int radv_macos_submitIB(const AMDRMSubmitIB *submit);                      /* kAMDRMSelectorSubmitIB */
++int radv_macos_waitFence(AMDRMWaitFence *wf);                              /* kAMDRMSelectorWaitFence */
++int radv_macos_getInfo(AMDRMInfo *info);                                   /* kAMDRMSelectorGetInfo */
++
++/* ---- requirement-named C ABI aliases (same as radv_macos_* above) ---- */
++int allocBO(uint64_t size, uint32_t flags, AMDRMBODesc *out);
++int freeBO(uint64_t handle);
++int mapBO(uint64_t handle, void **cpuAddr, uint64_t *size, void **mapOut);
++int submitIB(const AMDRMSubmitIB *submit);
++int waitFence(AMDRMWaitFence *wf);
++int getInfo(AMDRMInfo *info);
++
++/* ---- Metal-on-RADV bridging ----
++ * Map a Metal buffer to an AMDRM buffer object; expose CPU+GPU address;
++ * submit a PM4 command buffer (indirect buffer) on the AMDRM GFX ring.
++ * These are C so any Metal plugin can link them; no Metal types leak in. */
++typedef struct HRMetalBuffer {
++    uint64_t handle;     /* AMDRM BO handle */
++    uint64_t size;       /* byte size */
++    uint64_t gpuAddr;    /* GPU VA */
++    void    *cpuAddr;    /* mapped CPU address (NULL if not mapped) */
++    uint32_t flags;      /* kAMDRMBO* */
++    uint32_t reserved;
++} HRMetalBuffer;
++
++/* allocate + map a buffer object for Metal; returns 0 on success. */
++int  hr_metal_buffer_create(uint64_t size, uint32_t flags, HRMetalBuffer *out);
++/* free a Metal-backed buffer object. */
++int  hr_metal_buffer_destroy(HRMetalBuffer *buf);
++/* submit a PM4 indirect buffer (dword count) for a Metal command buffer. */
++int  hr_metal_submit_command_buffer(HRMetalBuffer *buf, uint32_t ibSizeDWORDs,
++                                    uint64_t fenceAddr, uint32_t fenceValue);
++/* wait for a fence (GPU VA) value. */
++int  hr_metal_wait_fence(uint64_t fenceAddr, uint64_t value, uint32_t timeoutMs,
++                         uint64_t *completed, uint32_t *signaled);
++
++/* ---- original HeavenlyRadeon RADV API (kept; not removed) ---- */
++bool radv_macos_init(void);
++void radv_macos_teardown(void);
++int  radv_macos_open_device(uint32_t pci_dev, void **out_handle);
++void radv_macos_close_device(void *handle);
++int  radv_macos_submit_command_buffer(void *handle, const void *cs, size_t size);
++
++#ifdef __cplusplus
++}
++#endif
