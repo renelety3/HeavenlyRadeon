@@ -1,0 +1,23 @@
+# radv-macos.patch — патч-цепочка Mesa RADV для macOS (аналог nvk-macos.patch у NullMoth).
+# Применяется к Mesa 26.x. Здесь — скелет; реальные hunk'и добавляются по мере порта.
+
+# 1. Платформа macOS: добавить platform_macos в meson options.
+# 2. RADV: заменить DRM ioctl на вызовы AMDRM kext (IOKit user client).
+# 3. ACO: без изменений (чистый C++).
+# 4. wsi: macOS surface через CAMetalLayer.
+# 5. Memory: GTT/VRAM через AMDRM GEM (shared memory для iGPU).
+
+--- a/src/amd/vulkan/radv_device.c
++++ b/src/amd/vulkan/radv_device.c
+@@
++/* macOS: device enumeration via IOKit instead of /dev/dri */
++#ifdef __APPLE__
++#include "radv_macos.h"
++#endif
+--- a/src/amd/vulkan/meson.build
++++ b/src/amd/vulkan/meson.build
+@@
+ # placeholder for macOS platform files
++if host_machine.system() == 'darwin'
++  radv_files += files('radv_macos.c')
++endif

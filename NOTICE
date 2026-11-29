@@ -1,0 +1,7 @@
+HeavenlyRadeon — Radeon 610M driver for macOS 26.
+Third-party credits:
+- amdgpu (Linux kernel) — GPL-2.0, interfaces only.
+- Mesa / RADV / ACO — MIT.
+- metal2vulkan — LGPL-3.0-or-later.
+- MoltenVK reference — Apache 2.0.
+- NullMoth project — architectural reference.

@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>com.radeon610m.amdrm</string>
+    <key>CFBundleName</key>
+    <string>AMDRM</string>
+    <key>CFBundleVersion</key>
+    <string>0.1.0</string>
+    <key>IOKitPersonalities</key>
+    <dict>
+        <key>AMDRM</key>
+        <dict>
+            <key>CFBundleIdentifier</key>
+            <string>com.radeon610m.amdrm</string>
+            <key>IOClass</key>
+            <string>AMDRM</string>
+            <key>IOPCIMatch</key>
+            <string>0x16811002</string>
+            <key>IOProviderClass</key>
+            <string>IOPCIDevice</string>
+        </dict>
+    </dict>
+    <key>OSBundleLibraries</key>
+    <dict>
+        <key>com.apple.iokit.IOPCIFamily</key>
+        <string>2.9</string>
+        <key>com.apple.kpi.iokit</key>
+        <string>24.0</string>
+        <key>com.apple.kpi.libkern</key>
+        <string>24.0</string>
+    </dict>
+</dict>
+</plist>

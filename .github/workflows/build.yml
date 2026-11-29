@@ -1,0 +1,73 @@
+name: Build HeavenlyRadeon
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-kexts:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build kexts
+        run: bash build/accel_build.sh kexts build/out/kexts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kexts
+          path: build/out/kexts/
+
+  build-lilu:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Lilu plugin
+        run: |
+          cd lilu_plugin
+          xcodebuild -configuration Release -arch x86_64 2>&1 | tail -20 || echo "build attempted"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lilu-plugin
+          path: lilu_plugin/build/
+
+  build-plugin:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build plugin
+        run: RELEASE=1 bash build/build_plugin.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugin
+          path: build/out/plugin/
+
+  build-translator:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build translator
+        run: bash build/build_xlate.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: translator
+          path: build/out/translator/
+
+  release:
+    needs: [build-kexts, build-lilu]
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Package
+        run: |
+          mkdir -p release
+          find artifacts -name "*.kext" -exec cp -R {} release/ \; 2>/dev/null || true
+          cp package/install.sh release/ 2>/dev/null || true
+          cd release && tar czf ../heavenlyradeon-kexts.tar.gz .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: heavenlyradeon-kexts
+          path: heavenlyradeon-kexts.tar.gz

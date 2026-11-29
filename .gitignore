@@ -1,0 +1,8 @@
+build/
+build_fast/
+build_cmake/
+*.o
+*.dylib
+*.kext
+.DS_Store
+out/
